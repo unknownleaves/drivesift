@@ -1,0 +1,65 @@
+# On every push and pull request, on a real Windows machine:
+#   1. runs the safety tests (protected files, links, temp rules),
+#   2. opens every screen with sample data and saves screenshots,
+#   3. builds DriveSift.exe and checks that it starts.
+# Screenshots and the .exe are attached to the run (Actions tab -> the run -> Artifacts).
+# Read-only: this workflow can't change the repository and uses no secrets.
+name: Test & build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller==6.11.1
+
+      - name: Safety tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Screens (sample data)
+        env:
+          SCREENSHOT_DIR: screenshots
+        run: python tests/smoke_gui.py
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: screenshots
+          if-no-files-found: ignore
+
+      - name: Build DriveSift.exe
+        run: pyinstaller --noconfirm --onefile --windowed --name DriveSift --icon assets/drivesift.ico --add-data "assets;assets" drivesift.py
+
+      - name: Check DriveSift.exe starts
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/DriveSift.exe -ArgumentList '--selftest' -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "DriveSift.exe did not exit (hung?)" }
+          if ($p.ExitCode -ne 0) { throw "DriveSift.exe self-test failed with exit code $($p.ExitCode)" }
+          $mb = [math]::Round((Get-Item dist/DriveSift.exe).Length / 1MB, 1)
+          Write-Host "::notice::DriveSift.exe starts fine ($mb MB)"
+
+      - name: Upload DriveSift.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: DriveSift-exe
+          path: dist/DriveSift.exe
