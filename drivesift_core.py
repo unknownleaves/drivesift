@@ -372,7 +372,9 @@ def protected_roots():
         drive = (env.get("SystemDrive") or "C:") + "\\"
         roots += [os.path.join(drive, "Windows"), os.path.join(drive, "Program Files"),
                   os.path.join(drive, "Program Files (x86)"), os.path.join(drive, "ProgramData")]
-    return {_norm(r) for r in roots if r}
+    roots = [r for r in roots if r]
+    # both as written and fully resolved (links followed, short 8.3 names like RUNNER~1 expanded)
+    return {_norm(r) for r in roots} | {_norm(os.path.realpath(r)) for r in roots}
 
 
 def _within(path, root):
