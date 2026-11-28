@@ -1,6 +1,6 @@
 """DriveSift: find what's eating your drives, then delete it, shrink it or clean it up.
 
-Run with:  python drivesift.py      (Windows 10/11, Python 3.9+, PySide6)
+Run with:  python drivesift.py      (Windows 10/11, Python 3.10+, PySide6)
 """
 import ctypes
 import os

@@ -31,7 +31,7 @@ DriveSift is careful by design:
 
 ## Run it
 
-1. Install **Python 3.9 to 3.13** from https://www.python.org/downloads/ (tick **"Add python.exe to PATH"**).
+1. Install **Python 3.10 or newer** from https://www.python.org/downloads/ (tick **"Add python.exe to PATH"**).
 2. Download this repository (**Code → Download ZIP**) and unzip it.
 3. Double-click **`Start DriveSift.bat`**. The first launch installs the interface library (PySide6-Essentials, about 80 MB).
 
