@@ -33,8 +33,11 @@ SAMPLE = {
     "D": [("Backups/Backup_2025-08.zip", 9.4, 370), ("Media/GoPro/GoPro_Ride_Merged.mp4", 7.9, 150),
           ("Media/Courses/Lecture_series_ep12.mkv", 2.4, 380), ("Archive/photos_raw_2024.7z", 2.2, 330)],
     "E": [("Games/StarRunner/Content/content_04.pak", 4.8, 1)],
+    "Z": [("Movies/Family/Summer_2023_full.mp4", 14.2, 500), ("Movies/Family/Birthday_raw.mov", 8.8, 420),
+          ("Backups/laptop_image.vhdx", 31.5, 200)],
 }
-DRIVES = {"C": ("Windows", "NVMe SSD", 953, 812), "D": ("Media", "HDD", 1863, 1239), "E": ("Games", "SSD", 931, 671)}
+DRIVES = {"C": ("Windows", "NVMe SSD", 953, 812), "D": ("Media", "HDD", 1863, 1239), "E": ("Games", "SSD", 931, 671),
+          "Z": ("Family", "Network share", 3726, 2950)}
 
 
 def fail(msg):
@@ -60,7 +63,8 @@ def build():
                 f.write("x" * 100)
         label, media, total, used = DRIVES[letter]
         drives.append(dict(root=root, letter=letter, label=label, media=media, total=total * GB, used=used * GB,
-                           free=(total - used) * GB))
+                           free=(total - used) * GB, network=letter == "Z", online=True,
+                           unc="\\\\NAS\\Family" if letter == "Z" else ""))
     return drives
 
 
@@ -77,7 +81,7 @@ def main():
     used = free_before - shutil.disk_usage(TMP).free
     if used > 2 * GB:
         fail(f"sample files used {used / GB:.1f} GB of real disk space; they should be sparse")
-    ds.list_drives = lambda include_usb=False: drives
+    ds.list_drives = lambda include_usb=False, shares=(), include_network=True: drives
     q = app.create_app()
     state = app.State(ds.Settings(os.path.join(TMP, "settings.json")))
     state.load()
@@ -157,6 +161,40 @@ def main():
         pass
     if not os.path.exists(hib["path"]):
         fail("a protected file disappeared")
+
+    # Review drive: open a folder, mark some Keep / Delete
+    rv = win.pages["review"]
+    win.go("review")
+    rv.pick_drive(drives[0]["root"])
+    QTest.qWait(600)
+    rv.open_folder(os.path.join(drives[0]["root"], "Users", "Ana"))
+    QTest.qWait(800)
+    for it in rv.items:
+        if it["name"] == "VMs":
+            rv.set_choice(it, "delete")
+        if it["name"] == "Videos":
+            rv.set_choice(it, "keep")
+    rv.on_listed(rv.folder, rv.items)
+    QTest.qWait(1500)
+    shot(win, "review")
+    if "VMs" not in {c["name"] for c in rv._effective_deletes().values()}:
+        fail("review choices not recorded")
+    rv.choices = {}
+    # network drive shows on the Overview and its files are flagged as network
+    win.go("overview")
+    QTest.qWait(1500)
+    shot(win, "overview_network")
+    z = next(f for f in state.large_files() if f["name"] == "laptop_image.vhdx")
+    if not state.is_network(z["path"]):
+        fail("network file not recognised")
+    win.go("settings")
+    QTest.qWait(800)
+    shot(win, "settings_network")
+    # Keep: a kept file is no longer suggested
+    state.keep([z["path"]])
+    if any(f["path"] == z["path"] for f in state.over_threshold()):
+        fail("kept file still suggested")
+    state.unkeep([z["path"]])
 
     win.close()
     q.processEvents()

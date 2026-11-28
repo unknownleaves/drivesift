@@ -11,7 +11,7 @@ import time
 from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame, QGridLayout,
-                               QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QRadioButton,
+                               QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QRadioButton,
                                QScrollArea, QSlider, QStackedWidget, QVBoxLayout, QWidget)
 
 import drivesift_core as ds
@@ -41,6 +41,8 @@ class Bridge(QObject):
     ffmpeg_progress = Signal(int, int)
     ffmpeg_done = Signal(str)
     folder_share = Signal(str, float)
+    review_listed = Signal(str, list)
+    share_checked = Signal(str, bool)
     changed = Signal()
 
 
@@ -60,11 +62,37 @@ class State:
         self._large = None
 
     def load(self):
-        self.drives = ds.list_drives(self.settings.get("include_usb"))
+        self.drives = self.list_drives()
         saved = ds.load_scan()
         roots = {d["root"] for d in self.drives}
         self.scan = {r: v for r, v in saved.items() if r in roots}
         self._large = None
+
+    def list_drives(self):
+        return ds.list_drives(self.settings.get("include_usb"), self.settings.get("shares", []))
+
+    def kept(self):
+        return {os.path.normcase(p) for p in self.settings.get("kept", [])}
+
+    def is_kept(self, path, kept=None):
+        """True if the person marked this file, or a folder it's in, as Keep."""
+        kept = self.kept() if kept is None else kept
+        p = os.path.normcase(path)
+        return any(p == k or p.startswith(k.rstrip("\\/") + os.sep) for k in kept)
+
+    def keep(self, paths):
+        cur = list(self.settings.get("kept", []))
+        cur += [p for p in paths if os.path.normcase(p) not in {os.path.normcase(c) for c in cur}]
+        self.settings.set("kept", cur)
+        self._large = None
+
+    def unkeep(self, paths):
+        drop = {os.path.normcase(p) for p in paths}
+        self.settings.set("kept", [p for p in self.settings.get("kept", []) if os.path.normcase(p) not in drop])
+        self._large = None
+
+    def is_network(self, path):
+        return ds.is_network_path(path, self.drives)
 
     def drive_by_root(self, root):
         return next((d for d in self.drives if d["root"] == root), None)
@@ -84,10 +112,29 @@ class State:
             self._large = out
         return self._large
 
-    def forget(self, paths):
+    def forget(self, paths, sizes=None):
+        """Drop removed files/folders from the saved scan (and take their size off the folders above)."""
         gone = {os.path.normcase(p) for p in paths}
+
+        def under(p):
+            q = os.path.normcase(p)
+            return q in gone or any(q.startswith(g.rstrip("\\/") + os.sep) for g in gone)
         for res in self.scan.values():
-            res["large"] = [f for f in res.get("large", []) if os.path.normcase(f["path"]) not in gone]
+            res["large"] = [f for f in res.get("large", []) if not under(f["path"])]
+            dirs = res.get("dirs", {})
+            for p in list(dirs):
+                if under(p):
+                    del dirs[p]
+            for path, size in (sizes or {}).items():
+                parent = os.path.dirname(os.path.normpath(path))
+                while parent in dirs or (parent and os.path.normcase(parent).startswith(
+                        os.path.normcase(os.path.normpath(res["root"])))):
+                    if parent in dirs:
+                        dirs[parent] = max(0, dirs[parent] - size)
+                    up = os.path.dirname(parent)
+                    if up == parent:
+                        break
+                    parent = up
         self.queue = [p for p in self.queue if os.path.normcase(p) not in gone]
         ds.save_scan(self.scan)
         self._large = None
@@ -98,7 +145,8 @@ class State:
 
     def over_threshold(self):
         t = self.threshold()
-        return [f for f in self.large_files() if f["size"] >= t]
+        kept = self.kept()
+        return [f for f in self.large_files() if f["size"] >= t and not (kept and self.is_kept(f["path"], kept))]
 
     def temp_total(self, only_checked=False):
         skip = set(self.settings.get("temp_unchecked", [])) if only_checked else set()
@@ -220,6 +268,7 @@ class Sidebar(QWidget):
         group.setExclusive(True)
         for key, text, badge in (("overview", "Overview", None), ("scan", "Scan drives", None),
                                  ("large", "Large files", ("#11384A", "#67E8F9")),
+                                 ("review", "Review drive", None),
                                  ("shrink", "Shrink videos", None),
                                  ("temp", "Temp cleaner", ("#123A2C", "#7EE2B8")), ("settings", "Settings", None)):
             b = QPushButton(text)
@@ -325,13 +374,22 @@ class DriveCard(QFrame):
             state = "Healthy" if frac < 0.75 else "Getting full"
         self.ring = w.Ring(frac, col, 120)
         lay.addWidget(self.ring)
-        name = f"{drive['letter']}: {drive['label']}" if drive["letter"] != "/" else drive["label"]
+        name = ds.drive_name(drive)
+        if drive.get("network") and not drive.get("online"):
+            col, tcol, state = C["faint"], C["muted"], "Offline"
+            self.ring.set_value(0, col)
         extra = f"{large_count} large file{'s' if large_count != 1 else ''}"
         if temp_bytes:
             extra += f" · {ds.fmt_size(temp_bytes)} temp"
-        info, il = w.vbox(w.styled(state, 12, 700, tcol), w.styled(name, 18, 800),
-                          w.styled(f"{drive['media']} · {ds.fmt_size(drive['used'])} of {ds.fmt_size(drive['total'])}",
-                                   12, 500, C["muted"]),
+        title = w.styled(name, 18, 800, elide=True)
+        if drive.get("network"):
+            ic = QLabel()
+            ic.setPixmap(w.svg_icon("network", C["muted"], 16))
+            title, _ = w.hbox(ic, title, spacing=6, stretch_at=1)
+        info, il = w.vbox(w.styled(state, 12, 700, tcol), title,
+                          w.styled(f"{drive['media']} · {ds.fmt_size(drive['used'])} of {ds.fmt_size(drive['total'])}"
+                                   if drive.get("online", True) else
+                                   f"{drive['media']} · can't be reached right now", 12, 500, C["muted"]),
                           w.styled(extra, 12, 500, C["soft"]), spacing=6)
         lay.addWidget(info, 1)
 
@@ -452,7 +510,7 @@ class OverviewPage(QWidget):
         self.tm_drive.clear()
         for d in drives:
             if d["root"] in st.scan:
-                self.tm_drive.addItem(f"{d['letter']}: {d['label']}" if d["letter"] != "/" else d["label"], d["root"])
+                self.tm_drive.addItem(ds.drive_name(d), d["root"])
         idx = max(0, self.tm_drive.findData(cur))
         self.tm_drive.setCurrentIndex(idx)
         self.tm_drive.blockSignals(False)
@@ -613,15 +671,18 @@ class ScanPage(QWidget):
         else:
             self.timer.stop()
 
-    def start(self):
+    def start(self, roots=None):
         st = self.state
         if st.scanning:
             return
-        st.drives = ds.list_drives(st.settings.get("include_usb"))
-        chosen = st.settings.get("drives")
-        roots = [d["root"] for d in st.drives if chosen is None or d["root"] in chosen]
+        st.drives = st.list_drives()
+        if roots is None:
+            chosen = st.settings.get("drives")
+            roots = [d["root"] for d in st.drives if d.get("online", True) and
+                     ((chosen is None and not d.get("network")) or (chosen is not None and d["root"] in chosen))]
+        roots = [r for r in roots if st.drive_by_root(r)]
         if not roots:
-            tell(self, "Scan", "No drives are selected. Pick some in Settings.")
+            tell(self, "Scan", "No drives are selected, or they can't be reached. Pick drives in Settings.")
             return
         st.scanning = True
         self.roots = roots
@@ -641,7 +702,9 @@ class ScanPage(QWidget):
 
     def _title_for(self, i):
         d = self.state.drive_by_root(self.roots[i])
-        name = f"{d['letter']}: {d['label']}" if d["letter"] != "/" else d["label"]
+        name = ds.drive_name(d)
+        if d.get("network"):
+            name += " (network)"
         more = f" · drive {i + 1} of {len(self.roots)}" if len(self.roots) > 1 else ""
         self.title.setText(f"Scanning {name}")
         self.sub.setText("Reads folder listings only, so nothing is opened or changed" + more)
@@ -763,7 +826,8 @@ class ScanPage(QWidget):
             self.sub.setText(f"{len(st.over_threshold())} files over the limit")
         st.bridge.changed.emit()
         if not stopped:
-            self.go("large" if st.over_threshold() else "overview")
+            back, self.back = getattr(self, "back", None), None
+            self.go(back or ("large" if st.over_threshold() else "overview"))
 
     def stop(self):
         self.cancel()
@@ -806,6 +870,45 @@ class FileRow(w.ClickableRow):
         date.setFixedWidth(110)
         date.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(date)
+
+
+def remove_paths(parent, state, items):
+    """Remove [(path, size)] after one confirmation: local items go to the Recycle Bin, items on network
+    drives (which have no Recycle Bin) are deleted for good. Returns the paths that are gone."""
+    local = [(p, sz) for p, sz in items if not state.is_network(p)]
+    net = [(p, sz) for p, sz in items if state.is_network(p)]
+    total = sum(sz for _, sz in items)
+    what = os.path.basename(items[0][0]) if len(items) == 1 else f"{len(items)} items"
+    text = f"Remove {what} ({ds.fmt_size(total)})?\n\n"
+    if local:
+        text += (f"{len(local)} on this PC go to the Recycle Bin, so you can restore them. If one is too big for "
+                 "the Recycle Bin, Windows asks before deleting it for good.\n\n")
+    if net:
+        text += (f"{len(net)} on network drives ({ds.fmt_size(sum(sz for _, sz in net))}) will be DELETED FOR GOOD: "
+                 "network drives have no Recycle Bin.")
+    if not ask(parent, "Remove", text.strip(), "Delete for good" if net else "Move to Recycle Bin", danger=bool(net)):
+        return []
+    gone, errors = [], []
+    if local:
+        try:
+            gone += ds.send_to_recycle_bin([p for p, _ in local])
+        except (OSError, PermissionError) as e:
+            errors.append(str(e))
+    for p, _ in net:
+        try:
+            ds.delete_permanently(p)
+            gone.append(p)
+        except (OSError, PermissionError) as e:
+            errors.append(str(e))
+    sizes = dict(items)
+    if state.settings.get("keep_log", True):
+        for p in gone:
+            ds.log_removal("deleted-network" if state.is_network(p) else "recycled", p, sizes.get(p, 0))
+    if gone:
+        state.forget(gone, {p: sizes.get(p, 0) for p in gone})
+    if errors:
+        tell(parent, "Some items were not removed", "\n".join(errors[:8]))
+    return gone
 
 
 class LargeFilesPage(QWidget):
@@ -925,6 +1028,9 @@ class LargeFilesPage(QWidget):
         self.locked_box.setStyleSheet(f"background: {C['track']}; border-radius: 14px; padding: 14px; "
                                       f"color: {C['soft']}; font-size: 13px;")
         al.addWidget(self.locked_box)
+        self.net_note = w.styled("Network drive: there's no Recycle Bin here, so deleting is permanent.", 12, 500,
+                                 C["amber"], wrap=True)
+        al.addWidget(self.net_note)
         self.del_row, dl = w.hbox(spacing=8)
         self.recycle_one = w.button("Move to Recycle Bin", "ghost", self.recycle_this)
         self.delete_one = w.button("Delete for good…", "danger", self.delete_this)
@@ -932,6 +1038,8 @@ class LargeFilesPage(QWidget):
             b.setMinimumHeight(42)
             dl.addWidget(b, 1)
         al.addWidget(self.del_row)
+        self.keep_btn = w.button("Keep it: stop suggesting this file", "link", self.keep_this)
+        al.addWidget(self.keep_btn)
         al.addStretch(1)
         self.aside = aside
         body.addWidget(aside, 0)
@@ -1044,7 +1152,11 @@ class LargeFilesPage(QWidget):
         if f["locked"]:
             hint = ds.SYSTEM_HINTS.get(f["name"].lower(), "DriveSift won't remove it.")
             self.locked_box.setText(f"<b style='color:{C['text']}'>{f['locked']}</b> {hint}")
+        net = self.state.is_network(f["path"])
         self.del_row.setVisible(not f["locked"])
+        self.recycle_one.setVisible(not net)
+        self.net_note.setVisible(net and not f["locked"])
+        self.keep_btn.setVisible(not f["locked"])
 
     def _share(self, path, size):
         folder, total, n = os.path.dirname(path), 0, 0
@@ -1080,24 +1192,14 @@ class LargeFilesPage(QWidget):
         files = [f for f in files if f and not f["locked"]]
         if not files:
             return
-        size = sum(f["size"] for f in files)
-        what = files[0]["name"] if len(files) == 1 else f"{len(files)} files"
-        if not ask(self, "Move to Recycle Bin",
-                   f"Move {what} ({ds.fmt_size(size)}) to the Recycle Bin?\n\nYou can restore it from there. "
-                   "If a file is too big for the Recycle Bin, Windows will ask before deleting it for good.",
-                   "Move to Recycle Bin"):
-            return
-        try:
-            gone = ds.send_to_recycle_bin([f["path"] for f in files])
-        except (OSError, PermissionError) as e:
-            tell(self, "Not moved", str(e))
-            return
-        if self.state.settings.get("keep_log", True):
-            for f in files:
-                if f["path"] in gone:
-                    ds.log_removal("recycled", f["path"], f["size"])
+        gone = remove_paths(self, self.state, [(f["path"], f["size"]) for f in files])
         self.checked -= set(gone)
-        self.state.forget(gone)
+
+    def keep_this(self):
+        if self.sel:
+            self.state.keep([self.sel])
+            self.checked.discard(self.sel)
+            self.state.bridge.changed.emit()
 
     def recycle_selected(self):
         self._recycle(list(self.checked))
@@ -1122,7 +1224,7 @@ class LargeFilesPage(QWidget):
             return
         if self.state.settings.get("keep_log", True):
             ds.log_removal("deleted", f["path"], f["size"])
-        self.state.forget([f["path"]])
+        self.state.forget([f["path"]], {f["path"]: f["size"]})
 
     def _queue(self, paths):
         q = self.state.queue
@@ -1138,6 +1240,451 @@ class LargeFilesPage(QWidget):
         if self.sel:
             self._queue([self.sel])
 
+
+
+# ----------------------------------------------------------------------------
+# Review a drive: folders, then files; mark Keep or Delete; Apply
+# ----------------------------------------------------------------------------
+
+FOLDER_TILES = ["#3B2F8F", "#24485A", "#4A3F8F", "#2A2F5E", "#1E4D6B", "#352A6E"]
+
+
+def list_folder(folder, dirs, limit=400):
+    """The folder's sub-folders and files with sizes, biggest first. Sub-folder sizes come from the last
+    scan when it knows them, otherwise they're added up now (never following links or junctions)."""
+    items = []
+    try:
+        it = os.scandir(folder)
+    except OSError:
+        return items
+    with it:
+        for e in it:
+            try:
+                st = e.stat(follow_symlinks=False)
+                if e.is_symlink() or getattr(st, "st_file_attributes", 0) & ds.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if e.name.lower() in ds.SKIP_DIRS:
+                        continue
+                    key = os.path.normpath(e.path)
+                    size = dirs.get(key)
+                    if size is None:
+                        size = sum(stt.st_size for _, stt in ds._walk_files(e.path))
+                    items.append(dict(path=e.path, name=e.name, dir=True, size=size, mtime=st.st_mtime, kind="folder"))
+                else:
+                    items.append(dict(path=e.path, name=e.name, dir=False, size=st.st_size, mtime=st.st_mtime,
+                                      kind=ds.file_kind(e.name, e.path.lower())))
+            except OSError:
+                continue
+    items.sort(key=lambda i: -i["size"])
+    items = items[:limit]
+    for i in items:
+        i["locked"] = ds.check_removable_dir(i["path"]) if i["dir"] else ds.check_removable(i["path"])
+    return items
+
+
+class ChoiceToggle(QWidget):
+    """Keep | Delete pair for one row."""
+    changed = Signal(str)
+
+    def __init__(self, value="", can_delete=True):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.keep = QPushButton("Keep")
+        self.delete = QPushButton("Delete")
+        for b, on_col, on_bg in ((self.keep, C["green_t"], "#123A2C"), (self.delete, C["red_t"], "#4A1C24")):
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedSize(68, 32)
+            b.setStyleSheet(f"QPushButton {{ min-height: 32px; padding: 0; border-radius: 8px; font-size: 12px; "
+                            f"font-weight: 700; background: transparent; border: 1px solid {C['line2']}; "
+                            f"color: {C['soft']}; }} QPushButton:hover {{ background: {C['hover']}; }}"
+                            f"QPushButton:checked {{ background: {on_bg}; color: {on_col}; border: 1px solid {on_bg}; }}"
+                            f"QPushButton:disabled {{ color: {C['faint']}; border-color: {C['track']}; }}")
+            lay.addWidget(b)
+        self.delete.setEnabled(can_delete)
+        self.keep.setChecked(value == "keep")
+        self.delete.setChecked(value == "delete")
+        self.keep.clicked.connect(lambda on: self._pick("keep" if on else ""))
+        self.delete.clicked.connect(lambda on: self._pick("delete" if on else ""))
+
+    def _pick(self, v):
+        self.keep.setChecked(v == "keep")
+        self.delete.setChecked(v == "delete")
+        self.changed.emit(v)
+
+
+class ReviewRow(w.ClickableRow):
+    def __init__(self, item, choice, biggest):
+        super().__init__()
+        self.item = item
+        self.setObjectName("rrow")
+        self.setCursor(Qt.PointingHandCursor if item["dir"] else Qt.ArrowCursor)
+        self.setStyleSheet(f"QFrame#rrow {{ background: transparent; border: 0; border-bottom: 1px solid #1C2046; }}"
+                           f"QFrame#rrow:hover {{ background: {C['hover']}; }}")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(18, 9, 18, 9)
+        lay.setSpacing(12)
+        ic = QLabel()
+        col = C["lav"] if item["dir"] else ds.KINDS[item["kind"]][1]
+        ic.setPixmap(w.svg_icon("folder" if item["dir"] else "file", col, 20))
+        ic.setFixedWidth(22)
+        lay.addWidget(ic)
+        name = w.styled(item["name"], 14, 700 if item["dir"] else 600, elide=True)
+        sub = ("Folder · open to see inside" if item["dir"] else
+               f"{ds.KINDS[item['kind']][0]} · changed {ds.fmt_ago(item['mtime'])}")
+        if item["locked"]:
+            sub = "Protected · " + item["locked"].rstrip(".")
+        nb, _ = w.vbox(name, w.styled(sub, 12, 500, C["muted"], elide=True), spacing=2)
+        lay.addWidget(nb, 1)
+        size = w.styled(ds.fmt_size(item["size"]), 13, 700, mono=True)
+        bar = w.Bar([], height=6, gap=0)
+        bar.set_segments([(max(item["size"], 1), col)], total=max(biggest, 1))
+        sb, _ = w.vbox(size, bar, spacing=5)
+        sb.setFixedWidth(150)
+        lay.addWidget(sb)
+        self.toggle = ChoiceToggle(choice, can_delete=not item["locked"])
+        lay.addWidget(self.toggle)
+
+
+class ReviewPage(QWidget):
+    def __init__(self, state, go):
+        super().__init__()
+        self.state, self.go = state, go
+        self.root = None
+        self.folder = None
+        self.choices = {}  # path -> dict(choice, size, name, dir)
+        self.items = []
+        self.loading = False
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(36, 22, 36, 24)
+        outer.setSpacing(16)
+        head, _, self.sub = header("Review a drive", "Mark what stays and what goes. Nothing is removed until you "
+                                                     "press Apply.")
+        outer.addWidget(head)
+        self.drive_row = QHBoxLayout()
+        self.drive_row.setSpacing(8)
+        outer.addLayout(self.drive_row)
+        self.drive_group = QButtonGroup(self)
+        self.drive_group.setExclusive(True)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        main = QFrame()
+        main.setObjectName("card")
+        ml = QVBoxLayout(main)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(0)
+        top = QWidget()
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(18, 14, 18, 14)
+        tl.setSpacing(12)
+        crumb_row = QHBoxLayout()
+        crumb_row.setSpacing(6)
+        self.up_btn = w.button("", "small", self.go_up)
+        self.up_btn.setIcon(QIcon(w.svg_icon("up", C["text"], 16)))
+        self.up_btn.setFixedWidth(40)
+        self.up_btn.setAccessibleName("Up one folder")
+        crumb_row.addWidget(self.up_btn)
+        self.crumbs = QHBoxLayout()
+        self.crumbs.setSpacing(2)
+        crumb_row.addLayout(self.crumbs, 1)
+        self.folder_total = w.styled("", 13, 700, C["soft"], mono=True)
+        crumb_row.addWidget(self.folder_total)
+        tl.addLayout(crumb_row)
+        self.treemap = w.Treemap()
+        self.treemap.setFixedHeight(170)
+        self.treemap.picked.connect(self.open_folder)
+        tl.addWidget(self.treemap)
+        ml.addWidget(top)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet(f"QScrollArea, QScrollArea > QWidget > QWidget {{ background: {C['panel']}; "
+                                  "border-bottom-left-radius: 18px; border-bottom-right-radius: 18px; }")
+        inner = QWidget()
+        self.rows = QVBoxLayout(inner)
+        self.rows.setContentsMargins(0, 0, 0, 0)
+        self.rows.setSpacing(0)
+        self.scroll.setWidget(inner)
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background: {C['line']};")
+        ml.addWidget(line)
+        ml.addWidget(self.scroll, 1)
+        body.addWidget(main, 3)
+
+        aside, al = w.card(pad=(20, 20, 20, 20), spacing=14)
+        aside.setMinimumWidth(320)
+        aside.setMaximumWidth(380)
+        al.addWidget(w.label("YOUR CHOICES", "eyebrow"))
+        self.free_lb = QLabel()
+        self.free_lb.setTextFormat(Qt.RichText)
+        al.addWidget(self.free_lb)
+        self.free_sub = w.styled("", 12, 500, C["muted"], wrap=True)
+        al.addWidget(self.free_sub)
+        self.usage = w.Bar([], height=12, gap=2)
+        al.addWidget(self.usage)
+        leg, _ = w.hbox(w.Swatch(C["violet"]), w.styled("stays", 12, 500, C["soft"]), 14,
+                        w.Swatch(C["pink"]), w.styled("to delete", 12, 500, C["soft"]), 14,
+                        w.Swatch(C["track"]), w.styled("free", 12, 500, C["soft"]), None, spacing=6)
+        al.addWidget(leg)
+        self.del_title = w.styled("", 13, 700, C["red_t"])
+        al.addWidget(self.del_title)
+        self.del_list = QVBoxLayout()
+        self.del_list.setSpacing(6)
+        al.addLayout(self.del_list)
+        self.keep_title = w.styled("", 13, 700, C["green_t"])
+        al.addWidget(self.keep_title)
+        self.net_warn = w.styled("", 12, 500, C["amber"], wrap=True)
+        al.addWidget(self.net_warn)
+        al.addStretch(1)
+        al.addWidget(w.styled("Kept items stop showing up in Large files. Deleting uses the Recycle Bin on this PC; "
+                              "network drives have none, so deleting there is permanent.", 12, 500, C["muted"],
+                              wrap=True))
+        self.apply_btn = w.button("Apply", "primary", self.apply)
+        self.apply_btn.setMinimumHeight(48)
+        al.addWidget(self.apply_btn)
+        self.clear_btn = w.button("Clear choices", "link", self.clear_choices)
+        al.addWidget(self.clear_btn, 0, Qt.AlignHCenter)
+        body.addWidget(aside, 0)
+        outer.addLayout(body, 1)
+        state.bridge.review_listed.connect(self.on_listed)
+
+    # -- drive & folder --------------------------------------------------------
+    def refresh(self):
+        st = self.state
+        clear(self.drive_row)
+        for b in self.drive_group.buttons():
+            self.drive_group.removeButton(b)
+        if self.root and not st.drive_by_root(self.root):
+            self.root = None
+        for d in st.drives:
+            b = QPushButton(ds.drive_name(d))
+            b.setObjectName("seg")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(f"QPushButton#seg {{ background: {C['panel']}; border: 1px solid {C['line']}; "
+                            f"min-height: 40px; padding: 0 14px; }} QPushButton#seg:checked {{ background: "
+                            f"{C['accent']}; border-color: {C['accent']}; color: white; }}")
+            if d.get("network"):
+                b.setIcon(QIcon(w.svg_icon("network", C["soft"], 16)))
+            b.setEnabled(d.get("online", True))
+            b.clicked.connect(lambda _=False, r=d["root"]: self.pick_drive(r))
+            self.drive_group.addButton(b)
+            self.drive_row.addWidget(b)
+            if d["root"] == self.root:
+                b.setChecked(True)
+        self.drive_row.addStretch(1)
+        if not self.root:
+            first = next((d for d in st.drives if d["root"] in st.scan), None) or \
+                next((d for d in st.drives if d.get("online", True)), None)
+            if first:
+                self.pick_drive(first["root"])
+                return
+        self.load()
+        self.update_summary()
+
+    def pick_drive(self, root):
+        if root != self.root:
+            self.root = root
+            self.folder = root
+        for b in self.drive_group.buttons():
+            b.setChecked(b.text() == ds.drive_name(self.state.drive_by_root(root)))
+        self.load()
+        self.update_summary()
+
+    def open_folder(self, path):
+        self.folder = path
+        self.load()
+
+    def go_up(self):
+        if self.folder and os.path.normpath(self.folder) != os.path.normpath(self.root):
+            self.folder = os.path.dirname(os.path.normpath(self.folder))
+            self.load()
+
+    def load(self):
+        st = self.state
+        clear(self.rows)
+        self.draw_crumbs()
+        if not self.root:
+            self.rows.addWidget(self._empty("No drives found."))
+            return
+        res = st.scan.get(self.root)
+        if not res:
+            box, bl = w.vbox(spacing=12, margins=(18, 24, 18, 24))
+            bl.addWidget(w.styled("This drive hasn't been scanned yet.", 15, 700))
+            bl.addWidget(w.styled("A scan adds up every folder once, so browsing it here is instant.", 13, 500,
+                                  C["muted"], wrap=True))
+            bl.addWidget(w.button("Scan this drive", "primary", lambda: self.go("scan", roots=[self.root],
+                                                                                   back="review")), 0, Qt.AlignLeft)
+            self.rows.addWidget(box)
+            self.rows.addStretch(1)
+            self.treemap.set_items([])
+            self.folder_total.setText("")
+            return
+        self.loading = True
+        self.rows.addWidget(self._empty("Reading folder…"))
+        folder, dirs = self.folder, res.get("dirs", {})
+        threading.Thread(target=lambda: st.bridge.review_listed.emit(folder, list_folder(folder, dirs)),
+                         daemon=True).start()
+
+    def _empty(self, text):
+        lb = w.styled(text, 13, 500, C["muted"], wrap=True)
+        lb.setContentsMargins(18, 18, 18, 18)
+        return lb
+
+    def draw_crumbs(self):
+        clear(self.crumbs)
+        if not self.folder:
+            return
+        root = os.path.normpath(self.root)
+        rel = os.path.relpath(os.path.normpath(self.folder), root) if self.folder != self.root else "."
+        parts = [] if rel == "." else rel.split(os.sep)
+        trail = [(ds.drive_name(self.state.drive_by_root(self.root)), root)]
+        acc = root
+        for p in parts:
+            acc = os.path.join(acc, p)
+            trail.append((p, acc))
+        for i, (name, path) in enumerate(trail):
+            last = i == len(trail) - 1
+            b = QPushButton(name)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(f"QPushButton {{ background: transparent; border: 0; min-height: 28px; padding: 0 4px; "
+                            f"font-size: 13px; font-weight: {800 if last else 600}; "
+                            f"color: {C['text'] if last else C['lav']}; }}"
+                            f"QPushButton:hover {{ color: {C['text']}; }}")
+            b.clicked.connect(lambda _=False, p=path: self.open_folder(p))
+            self.crumbs.addWidget(b)
+            if not last:
+                self.crumbs.addWidget(w.styled("›", 13, 700, C["faint"]))
+        self.crumbs.addStretch(1)
+        self.up_btn.setEnabled(len(trail) > 1)
+
+    def on_listed(self, folder, items):
+        if folder != self.folder:
+            return
+        self.loading = False
+        self.items = items
+        kept = self.state.kept()
+        for it in items:  # show existing Keep marks
+            if it["path"] not in self.choices and self.state.is_kept(it["path"], kept):
+                self.choices[it["path"]] = dict(choice="keep", size=it["size"], name=it["name"], dir=it["dir"],
+                                                saved=True)
+        clear(self.rows)
+        total = sum(i["size"] for i in items)
+        self.folder_total.setText(ds.fmt_size(total))
+        biggest = items[0]["size"] if items else 1
+        tiles = []
+        fi = 0
+        for it in items[:12]:
+            if it["dir"]:
+                col = FOLDER_TILES[fi % len(FOLDER_TILES)]
+                fi += 1
+            else:
+                col = ds.KINDS[it["kind"]][2]
+            tiles.append((it["name"], it["size"], col, it["path"] if it["dir"] else ""))
+        self.treemap.set_items(tiles)
+        for it in items:
+            ch = self.choices.get(it["path"], {}).get("choice", "")
+            row = ReviewRow(it, ch, biggest)
+            row.toggle.changed.connect(lambda v, it=it: self.set_choice(it, v))
+            if it["dir"]:
+                row.clicked.connect(lambda p=it["path"]: self.open_folder(p))
+            self.rows.addWidget(row)
+        if not items:
+            self.rows.addWidget(self._empty("This folder is empty, or DriveSift isn't allowed to read it."))
+        self.rows.addStretch(1)
+
+    # -- choices ---------------------------------------------------------------
+    def set_choice(self, it, v):
+        if v:
+            self.choices[it["path"]] = dict(choice=v, size=it["size"], name=it["name"], dir=it["dir"])
+        else:
+            old = self.choices.pop(it["path"], None)
+            if old and old.get("saved"):
+                self.state.unkeep([it["path"]])
+                self.state.bridge.changed.emit()
+        self.update_summary()
+
+    def clear_choices(self):
+        self.choices = {p: c for p, c in self.choices.items() if c.get("saved")}
+        self.load()
+        self.update_summary()
+
+    def _effective_deletes(self):
+        """Deleting a folder already covers anything chosen inside it."""
+        dels = {p: c for p, c in self.choices.items() if c["choice"] == "delete"}
+        out = {}
+        for p, c in dels.items():
+            q = os.path.normcase(p)
+            if not any(q != os.path.normcase(o) and q.startswith(os.path.normcase(o).rstrip("\\/") + os.sep)
+                       for o in dels):
+                out[p] = c
+        return out
+
+    def update_summary(self):
+        dels = self._effective_deletes()
+        keeps = [p for p, c in self.choices.items() if c["choice"] == "keep" and not c.get("saved")]
+        saved = [p for p, c in self.choices.items() if c.get("saved")]
+        free = sum(c["size"] for c in dels.values())
+        mono = f"font-family:'{w.MONO}';"
+        self.free_lb.setText(f"<span style=\"{mono} font-size:40px; font-weight:800;\">{ds.gb(free)}</span>"
+                             f"<span style=\"{mono} font-size:18px; color:{C['muted']};\"> GB</span>")
+        d = self.state.drive_by_root(self.root) if self.root else None
+        if d and d.get("total"):
+            after = max(d["used"] - free, 0)
+            self.free_sub.setText(f"freed on {ds.drive_name(d)} · {ds.fmt_size(d['used'])} used now, "
+                                  f"{ds.fmt_size(after)} after")
+            self.usage.set_segments([(after, C["violet"]), (free, C["pink"]), (d["total"] - d["used"], C["track"])],
+                                    total=d["total"], animate=False)
+        else:
+            self.free_sub.setText("will be freed")
+            self.usage.set_segments([], total=1, animate=False)
+        clear(self.del_list)
+        self.del_title.setText(f"Delete · {len(dels)}" if dels else "Nothing marked to delete yet")
+        self.del_title.setStyleSheet(f"color: {C['red_t'] if dels else C['muted']};")
+        for p, c in sorted(dels.items(), key=lambda x: -x[1]["size"])[:6]:
+            r, _ = w.hbox(w.styled(("▸ " if c["dir"] else "") + c["name"], 12, 500, C["soft"], elide=True),
+                          w.styled(ds.fmt_size(c["size"]), 12, 700, mono=True), spacing=8, stretch_at=0)
+            self.del_list.addWidget(r)
+        if len(dels) > 6:
+            self.del_list.addWidget(w.styled(f"and {len(dels) - 6} more", 12, 500, C["muted"]))
+        self.keep_title.setText(f"Keep · {len(keeps)} new" + (f", {len(saved)} kept before" if saved else "")
+                                if keeps or saved else "")
+        net = [p for p in dels if self.state.is_network(p)]
+        self.net_warn.setText(f"{len(net)} of the items to delete are on a network drive and will be deleted for "
+                              "good." if net else "")
+        self.net_warn.setVisible(bool(net))
+        n = len(dels) + len(keeps)
+        self.apply_btn.setEnabled(bool(n))
+        parts = []
+        if dels:
+            parts.append(f"delete {len(dels)} ({ds.fmt_size(free)})")
+        if keeps:
+            parts.append(f"keep {len(keeps)}")
+        self.apply_btn.setText("Apply: " + ", ".join(parts) if parts else "Apply")
+
+    def apply(self):
+        dels = self._effective_deletes()
+        keeps = [p for p, c in self.choices.items() if c["choice"] == "keep" and not c.get("saved")]
+        if keeps:
+            self.state.keep(keeps)
+            for p in keeps:
+                self.choices[p]["saved"] = True
+        gone = []
+        if dels:
+            gone = remove_paths(self, self.state, [(p, c["size"]) for p, c in dels.items()])
+            for p in gone:
+                self.choices.pop(p, None)
+        self.state.bridge.changed.emit()
+        self.load()
+        self.update_summary()
+        if keeps and not dels:
+            tell(self, "Review", f"Kept {len(keeps)} item{'s' if len(keeps) != 1 else ''}. They won't be suggested "
+                                 "again.")
 
 # ----------------------------------------------------------------------------
 # Shrink
@@ -1279,8 +1826,10 @@ class ShrinkPage(QWidget):
         ll.addLayout(brow)
         self.pause_cb = w.Check("Pause while I'm gaming or on battery", s.get("pause_busy", True))
         self.pause_cb.toggled.connect(lambda on: (s.set("pause_busy", on), s.set("pause_battery", on)))
-        self.replace_cb = w.Check("Check the new file plays, then send the original to the Recycle Bin",
+        self.replace_cb = w.Check("Replace the original in its place once the shrunk copy checks out",
                                   s.get("replace_original", True))
+        self.replace_cb.setToolTip("The shrunk video takes the original's place and name (as .mp4). On this PC "
+                                   "the original goes to the Recycle Bin; on network drives it's deleted for good.")
         self.replace_cb.toggled.connect(lambda on: s.set("replace_original", on))
         ll.addWidget(self.pause_cb)
         ll.addWidget(self.replace_cb)
@@ -1442,6 +1991,14 @@ class ShrinkPage(QWidget):
         if self.running() or not st.queue:
             return
         paths = list(st.queue)
+        net = [p for p in paths if st.is_network(p)]
+        if net and st.settings.get("replace_original", True):
+            if not ask(self, "Network drives",
+                       f"{len(net)} of these videos are on a network drive. Network drives have no Recycle Bin, so "
+                       "once each shrunk copy checks out (it opens and is the same length), its ORIGINAL IS DELETED "
+                       "FOR GOOD and the shrunk copy takes its place and name.\n\nGo ahead?",
+                       "Shrink and replace", danger=True):
+                return
         self.items = [[p, "wait", "Waiting", 0.0] for p in paths]
         b = st.bridge
         st.job = se.ShrinkJob(paths, st.settings, st.gpu,
@@ -1915,11 +2472,34 @@ class SettingsPage(QWidget):
                                wrap=True))
         eel.addStretch(1)
         grid.addWidget(e, 2, 1)
+
+        n, nl = w.card(pad=(20, 20, 20, 20), spacing=12)
+        nh, _ = w.hbox(w.label("Network drives", "h2"), None)
+        nl.addWidget(nh)
+        nl.addWidget(w.styled("Drives mapped in File Explorer (like Z:) appear by themselves. Add a share's address "
+                              "to include one that isn't mapped. DriveSift uses your Windows sign-in for them and "
+                              "never asks for or stores passwords.", 13, 500, C["soft"], wrap=True))
+        self.share_rows = QVBoxLayout()
+        self.share_rows.setSpacing(6)
+        nl.addLayout(self.share_rows)
+        self.share_in = QLineEdit()
+        self.share_in.setPlaceholderText("\\\\NAS\\Media")
+        self.share_in.setMinimumHeight(40)
+        self.share_in.setStyleSheet(f"QLineEdit {{ border-radius: 10px; border: 1px solid {C['line2']}; "
+                                    f"background: {C['bg']}; padding: 0 12px; font-family: '{w.MONO}'; "
+                                    "font-size: 13px; }")
+        self.share_in.returnPressed.connect(self.add_share)
+        add, _ = w.hbox(self.share_in, w.button("Add share", "small", self.add_share), spacing=8, stretch_at=0)
+        nl.addWidget(add)
+        self.share_msg = w.styled("", 12, 500, C["muted"], wrap=True)
+        nl.addWidget(self.share_msg)
+        grid.addWidget(n, 3, 0, 1, 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
         lay.addStretch(1)
         state.bridge.gpu_found.connect(lambda g: self.refresh())
+        state.bridge.share_checked.connect(self.on_share_checked)
 
     def on_limit(self, v):
         self.limit_lb.setText(f"{v} GB")
@@ -1936,8 +2516,12 @@ class SettingsPage(QWidget):
         clear(self.drive_row)
         chosen = s.get("drives")
         for d in st.drives:
-            name = f"{d['letter']}: {d['label']}" if d["letter"] != "/" else d["label"]
-            cb = w.Check(name, chosen is None or d["root"] in chosen)
+            name = ds.drive_name(d)
+            cb = w.Check(name, (chosen is None and not d.get("network")) or (chosen is not None and d["root"] in chosen))
+            if d.get("network"):
+                cb.setIcon(QIcon(w.svg_icon("network", C["soft"], 16)))
+                cb.setToolTip("Network drive. Scanning one reads every folder over the network, which takes longer.")
+            cb.setEnabled(d.get("online", True))
             cb.setStyleSheet(f"QCheckBox {{ background: {C['card']}; border: 1px solid {C['line']}; "
                              "border-radius: 10px; padding: 0 12px; min-height: 40px; }")
             cb.toggled.connect(lambda on, r=d["root"]: self.toggle_drive(r, on))
@@ -1955,12 +2539,22 @@ class SettingsPage(QWidget):
             self.ex_rows.addWidget(self._ex_row(p, None))
         for p in s.get("excluded", []):
             self.ex_rows.addWidget(self._ex_row(p, lambda _=False, p=p: self.remove_folder(p)))
+        clear(self.share_rows)
+        for d in st.drives:
+            if d.get("network"):
+                state_txt = ("mapped" if d.get("letter") else "added") + ("" if d.get("online") else " · offline")
+                saved = not d.get("letter")
+                self.share_rows.addWidget(self._ex_row(
+                    f"{ds.drive_name(d)}  ({d.get('unc') or d['root']})" if d.get("letter") else d["root"].rstrip("\\"),
+                    (lambda _=False, r=d["root"]: self.remove_share(r)) if saved else None, state_txt))
+        if not any(d.get("network") for d in st.drives):
+            self.share_rows.addWidget(w.styled("No network drives yet.", 12, 500, C["muted"]))
         ff, _ = se.find_ffmpeg()
         self.ff_path.setText(os.path.dirname(ff) if ff else "not installed yet")
         self.gpu_lb.setText(st.gpu["name"] + " found" if st.gpu else ("not checked yet" if not st.gpu_checked
                                                                       else "none found (CPU only)"))
 
-    def _ex_row(self, path, remove):
+    def _ex_row(self, path, remove, note="built in"):
         r = QFrame()
         r.setStyleSheet(f"background: {C['card']}; border-radius: 8px;")
         l = QHBoxLayout(r)
@@ -1976,19 +2570,52 @@ class SettingsPage(QWidget):
             b.clicked.connect(remove)
             l.addWidget(b)
         else:
-            l.addWidget(w.styled("built in", 12, 500, C["muted"]))
+            l.addWidget(w.styled(note, 12, 500, C["muted"]))
         return r
+
+    def add_share(self):
+        text = self.share_in.text().strip().replace("/", "\\").rstrip("\\")
+        if not ds.valid_share(text):
+            self.share_msg.setText("Type a share address like \\\\NAS\\Media (two back-slashes, the computer "
+                                   "name, a back-slash, the share name).")
+            return
+        s = self.state.settings
+        if text.lower() not in {x.lower() for x in s.get("shares", [])}:
+            s.set("shares", s.get("shares", []) + [text])
+        self.share_in.clear()
+        self.share_msg.setText(f"Checking {text}…")
+
+        def check():
+            ok = os.path.isdir(text)
+            self.state.bridge.share_checked.emit(text, ok)
+        threading.Thread(target=check, daemon=True).start()
+
+    def on_share_checked(self, text, ok):
+        self.share_msg.setText(f"{text} is reachable." if ok else
+                               f"{text} can't be reached right now. It's saved and will show as offline until it's "
+                               "available. If it needs a password, open it once in File Explorer first.")
+        self.state.drives = self.state.list_drives()
+        self.refresh()
+        self.state.bridge.changed.emit()
+
+    def remove_share(self, root):
+        s = self.state.settings
+        r = os.path.normcase(root.rstrip("\\"))
+        s.set("shares", [x for x in s.get("shares", []) if os.path.normcase(x.rstrip("\\")) != r])
+        self.state.drives = self.state.list_drives()
+        self.refresh()
+        self.state.bridge.changed.emit()
 
     def toggle_drive(self, root, on):
         s = self.state.settings
         chosen = s.get("drives")
-        chosen = set(chosen if chosen is not None else [d["root"] for d in self.state.drives])
+        chosen = set(chosen if chosen is not None else [d["root"] for d in self.state.drives if not d.get("network")])
         (chosen.add if on else chosen.discard)(root)
         s.set("drives", sorted(chosen))
 
     def toggle_usb(self, on):
         self.state.settings.set("include_usb", on)
-        self.state.drives = ds.list_drives(on)
+        self.state.drives = self.state.list_drives()
         self.refresh()
 
     def add_folder(self):
@@ -2036,6 +2663,7 @@ class MainWindow(QMainWindow):
             "overview": OverviewPage(self.state, self.go),
             "scan": ScanPage(self.state, self.go),
             "large": LargeFilesPage(self.state, self.go),
+            "review": ReviewPage(self.state, self.go),
             "shrink": ShrinkPage(self.state, self.go),
             "temp": TempPage(self.state, self.go),
             "settings": SettingsPage(self.state, self.go),
@@ -2045,20 +2673,21 @@ class MainWindow(QMainWindow):
         self.current = None
         self.state.bridge.changed.connect(self.on_changed)
 
-    def go(self, key, start=False):
+    def go(self, key, start=False, roots=None, back=None):
         self.current = key
         self.sidebar.select(key)
         page = self.pages[key]
         self.stack.setCurrentWidget(page)
         if hasattr(page, "refresh"):
             page.refresh()
-        if key == "scan" and start:
-            page.start()
+        if key == "scan" and (start or roots):
+            page.back = back
+            page.start(roots)
         self.update_badges()
 
     def on_changed(self):
         self.update_badges()
-        if self.current in ("overview", "large") and not self.state.scanning:
+        if self.current in ("overview", "large", "review") and not self.state.scanning:
             self.pages[self.current].refresh()
 
     def update_badges(self):

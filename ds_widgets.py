@@ -135,6 +135,12 @@ ICONS = {
                 '2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
     "file": '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>',
     "check": '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+    "review": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
+              '<path d="M9 13l2 2 4-4"/>',
+    "folder": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    "network": '<rect x="3" y="3" width="18" height="7" rx="2"/><path d="M7 6.5h.01M12 10v5M5 19h14M12 15v4"/>'
+               '<circle cx="12" cy="19" r="1.5"/>',
+    "up": '<path d="M12 19V5M5 12l7-7 7 7"/>',
 }
 
 
@@ -371,8 +377,10 @@ class Bar(Animated):
 
 
 class Treemap(Animated):
-    """Squarified treemap of where the space goes."""
+    """Squarified treemap of where the space goes. Items: (label, bytes, colour[, key]).
+    Clicking a block that has a key emits picked(key)."""
     duration = 0.8
+    picked = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -384,11 +392,19 @@ class Treemap(Animated):
 
     def set_items(self, items):
         self.items = [i for i in items if i[1] > 0]
+        self.rects = self._layout(self.width(), self.height())
+        self.hover = -1
         self.replay()
 
+    def mousePressEvent(self, e):
+        for item, r in self.rects:
+            if r.contains(e.position()) and len(item) > 3 and item[3]:
+                self.picked.emit(item[3])
+                return
+
     def _layout(self, W, H):
-        items = sorted(self.items, key=lambda i: -i[1])[:9]
-        total = sum(v for _, v, _ in items) or 1
+        items = sorted(self.items, key=lambda i: -i[1])[:12]
+        total = sum(i[1] for i in items) or 1
         rects = []
 
         def worst(row, w):
@@ -396,7 +412,7 @@ class Treemap(Animated):
             return max(max(w * w * v / (s * s), (s * s) / (w * w * v)) for v in row) if s and w else 1e9
 
         rect = [0.0, 0.0, float(W), float(H)]
-        vals = [v / total * W * H for _, v, _ in items]
+        vals = [i[1] / total * W * H for i in items]
         idx = 0
         while idx < len(vals):
             x, y, w, h = rect
@@ -434,8 +450,10 @@ class Treemap(Animated):
         if h != self.hover:
             self.hover = h
             if h >= 0:
-                (label, v, _) = self.rects[h][0]
+                label, v = self.rects[h][0][:2]
                 self.setToolTip(f"{label}: {ds.fmt_size(v)}")
+            item = self.rects[h][0] if h >= 0 else ()
+            self.setCursor(Qt.PointingHandCursor if len(item) > 3 and item[3] else Qt.ArrowCursor)
             self.update()
 
     def leaveEvent(self, e):
@@ -448,7 +466,8 @@ class Treemap(Animated):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         a = 1 if NO_MOTION else self.progress()
-        for i, ((label, v, col), r) in enumerate(self.rects):
+        for i, (item, r) in enumerate(self.rects):
+            label, v, col = item[:3]
             rr = r.adjusted(2, 2, -2, -2)
             if rr.width() < 2 or rr.height() < 2:
                 continue

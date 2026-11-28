@@ -5,9 +5,11 @@
 
 **What it does**
 - **Overview:** one number for the space you can win back, a ring per drive, a treemap of where the space goes and your biggest files.
-- **Scan drives:** finds every file over your limit (2 GB by default) on your HDDs and SSDs, with a live radar, speed graph and resource meters.
+- **Scan drives:** finds every file over your limit (2 GB by default) on your HDDs, SSDs and **network drives**, with a live radar, speed graph and resource meters.
+- **Network drives:** drives mapped in File Explorer (like `Z:`) show up by themselves. Add other shares (`\\NAS\Media`) in Settings. DriveSift uses your Windows sign-in and never asks for or stores passwords.
+- **Review drive:** pick any drive, see its biggest folders as a treemap, open folders, and mark files or whole folders **Keep** or **Delete**. Nothing happens until you press **Apply**. Kept items stop being suggested.
 - **Large files:** pick 2, 3, 5 or 10 GB and up. Click a file to see the folder it lives in, then move it to the Recycle Bin, delete it for good or shrink it.
-- **Shrink videos:** uses the [VidShrink](https://github.com/unknownleaves/vidshrink) engine (two-pass H.264/H.265, GPU decoding). You choose how much of the PC it may use: Background, Balanced or Full speed.
+- **Shrink videos:** uses the [VidShrink](https://github.com/unknownleaves/vidshrink) engine (two-pass H.264/H.265, GPU decoding), on local and network drives. You choose how much of the PC it may use: Background, Balanced or Full speed. Once the shrunk copy is checked, it **replaces the original in its place**, under the same name (as `.mp4`) and with the same date.
 - **Temp cleaner:** Windows Update leftovers, temp folders, browser caches, crash dumps, thumbnail cache, the Recycle Bin.
 
 ## Safety
@@ -17,9 +19,11 @@ DriveSift is careful by design:
 - **It works offline.** It never sends anything anywhere and has no tracking. The only download is FFmpeg, and only when you click **Get FFmpeg** (from gyan.dev, the same place VidShrink gets it).
 - **No admin rights needed.** Folders that need them are shown as "Needs admin", with a button to restart as administrator if you want to.
 - **The Recycle Bin is the default.** If a file is too big for the bin, Windows asks before deleting it for good. "Delete for good" always asks first.
+- **Network drives have no Recycle Bin**, so removing or replacing a file there is permanent. DriveSift says so in red and asks before it does it.
+- **Folders are protected too.** It won't delete a whole drive or share, your user folder, or any folder that is or holds a Windows or program folder.
 - **Windows is off limits.** It refuses to remove `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, files marked as system files, and anything in `Windows`, `Program Files` or `ProgramData`. It never follows shortcuts, links or junctions into other folders.
 - **Temp cleaning only removes files older than 2 days** by default, and skips files that are in use. For browsers it only touches **cache** folders, never cookies, passwords, history or bookmarks.
-- **Shrinking keeps your original** until the new file has been checked (it opens and is the same length). Only then does the original go to the Recycle Bin, if you ticked that option.
+- **Shrinking keeps your original** until the new file has been checked (it opens and is the same length). Only then is the original replaced: sent to the Recycle Bin on this PC, or deleted (after asking) on a network drive. If the check fails, both files are kept.
 - **There's a log** of everything removed: `%LOCALAPPDATA%\DriveSift\removed.log`.
 
 ## Light on your PC

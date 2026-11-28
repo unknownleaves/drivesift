@@ -140,6 +140,82 @@ class TempCleaning(Base):
                 self.assertNotIn(bad, low)
 
 
+class Folders(Base):
+    def test_folder_totals_add_up(self):
+        touch(self.p("d", "a", "b", "x.bin"), 100 * 1024 ** 2)
+        touch(self.p("d", "a", "y.bin"), 50 * 1024 ** 2)
+        touch(self.p("d", "tiny", "z.txt"), 10)
+        dirs = ds.scan_drive(self.p("d") + os.sep)["dirs"]
+        mb = {os.path.relpath(k, self.tmp): v // 1024 ** 2 for k, v in dirs.items()}
+        self.assertEqual(mb, {"d": 150, os.path.join("d", "a"): 150, os.path.join("d", "a", "b"): 100})
+
+    def test_folder_protection(self):
+        os.environ["SystemRoot"] = self.p("Windows")
+        os.makedirs(self.p("Windows", "System32"))
+        os.makedirs(self.p("Users", "me", "Old"))
+        self.assertIsNotNone(ds.check_removable_dir(self.p("Windows")))
+        self.assertIsNotNone(ds.check_removable_dir(self.p("Windows", "System32")))
+        self.assertIsNotNone(ds.check_removable_dir(self.tmp[:3] if os.name == "nt" else "/"))
+        self.assertIsNone(ds.check_removable_dir(self.p("Users", "me", "Old")))
+        os.environ["HOME"] = os.environ["USERPROFILE"] = self.p("Users", "me")
+        self.assertIsNotNone(ds.check_removable_dir(self.p("Users", "me")))
+        self.assertIsNotNone(ds.check_removable_dir(self.p("Users")))
+
+    def test_folder_holding_protected_folder_is_refused(self):
+        os.environ["SystemRoot"] = self.p("box", "Windows")
+        os.makedirs(self.p("box", "Windows"))
+        self.assertIsNotNone(ds.check_removable_dir(self.p("box")))
+
+    def test_remove_tree_never_follows_links(self):
+        touch(self.p("precious", "photo.jpg"), 100)
+        touch(self.p("junk", "a", "b.tmp"), 10)
+        os.symlink(self.p("precious"), self.p("junk", "link"))
+        freed, skipped = ds.remove_tree(self.p("junk"))
+        self.assertFalse(os.path.exists(self.p("junk")))
+        self.assertTrue(os.path.exists(self.p("precious", "photo.jpg")))
+        self.assertEqual(freed, 10)
+
+    def test_delete_permanently_folder(self):
+        touch(self.p("old", "x.bin"), 5)
+        self.assertEqual(ds.delete_permanently(self.p("old")), 5)
+        self.assertFalse(os.path.exists(self.p("old")))
+
+
+class Network(Base):
+    def test_share_addresses(self):
+        self.assertTrue(ds.valid_share("\\\\NAS\\Media"))
+        self.assertTrue(ds.valid_share("\\\\192.168.1.20\\share\\sub"))
+        for bad in ("C:\\Videos", "\\\\NAS", "NAS\\Media", "\\\\NAS\\Me*dia", ""):
+            self.assertFalse(ds.valid_share(bad), bad)
+        self.assertTrue(ds.is_unc("\\\\NAS\\Media\\a.mp4"))
+        self.assertEqual(ds.share_name("\\\\NAS\\Media\\Movies"), "\\\\NAS\\Media")
+
+    def test_network_flag_from_drive_list(self):
+        drives = [dict(root=self.p("Z") + os.sep, network=True)]
+        self.assertTrue(ds.is_network_path(self.p("Z", "a.mp4"), drives))
+        self.assertFalse(ds.is_network_path(self.p("C", "a.mp4"), drives))
+
+    def test_replace_in_place_permanent(self):
+        import shrink_engine as se
+        touch(self.p("Z", "Movies", "Holiday.mov"), 1000, mtime=OLD)
+        touch(self.p("Z", "Movies", "Holiday_compressed.mp4"), 300, mtime=time.time())
+        se.ORIG_MTIME[self.p("Z", "Movies", "Holiday.mov")] = OLD
+        final, note = se.replace_in_place(self.p("Z", "Movies", "Holiday.mov"),
+                                          self.p("Z", "Movies", "Holiday_compressed.mp4"), permanent=True)
+        self.assertEqual(final, self.p("Z", "Movies", "Holiday.mp4"))
+        self.assertEqual(sorted(os.listdir(self.p("Z", "Movies"))), ["Holiday.mp4"])
+        self.assertAlmostEqual(os.path.getmtime(final), OLD, delta=2)
+
+    def test_replace_keeps_both_if_name_taken(self):
+        import shrink_engine as se
+        touch(self.p("Z", "a.mov"), 1000)
+        touch(self.p("Z", "a.mp4"), 50)
+        touch(self.p("Z", "a_compressed.mp4"), 300)
+        final, note = se.replace_in_place(self.p("Z", "a.mov"), self.p("Z", "a_compressed.mp4"), permanent=True)
+        self.assertEqual(final, self.p("Z", "a_compressed.mp4"))
+        self.assertTrue(os.path.exists(self.p("Z", "a.mp4")))
+
+
 class Settings(Base):
     def test_roundtrip_and_unknown_keys_ignored(self):
         path = self.p("s.json")

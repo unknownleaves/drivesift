@@ -96,6 +96,41 @@ class BudgetEncoder(vs.Encoder):
             raise RuntimeError("\n".join(errors[-8:]) or f"FFmpeg exited with code {rc}")
 
 
+def replace_in_place(original, out, permanent):
+    """Put the shrunk file where the original was.
+
+    The original goes to the Recycle Bin (local drives) or is deleted for good (`permanent`, used for
+    network shares, which have no Recycle Bin; the window asks first). The shrunk file then takes the
+    original's name (as .mp4) and keeps its 'modified' date. Returns (final_path, note).
+    """
+    if permanent:
+        ds.delete_permanently(original)
+        note = "Replaced the original (deleted for good: network drive)"
+    else:
+        if not ds.send_to_recycle_bin([original]):
+            return out, "Kept the original: it couldn't go to the Recycle Bin"
+        note = "Replaced the original (original in the Recycle Bin)"
+    target = os.path.splitext(original)[0] + ".mp4"
+    final = out
+    if not os.path.exists(target):
+        try:
+            os.replace(out, target)
+            final = target
+        except OSError:
+            note += "; saved as " + os.path.basename(out)
+    else:
+        note += "; saved as " + os.path.basename(out)
+    try:
+        st = os.stat(final)
+        os.utime(final, (st.st_atime, ORIG_MTIME.pop(original, st.st_mtime)))
+    except OSError:
+        pass
+    return final, note
+
+
+ORIG_MTIME = {}
+
+
 class ShrinkJob:
     """Shrinks a list of videos one after another on a background thread.
 
@@ -181,6 +216,7 @@ class ShrinkJob:
             self.on_item(i, "work", "Reading")
             before = os.path.getsize(path) if os.path.exists(path) else 0
             try:
+                ORIG_MTIME[path] = os.path.getmtime(path)
                 info = vs.probe(ffprobe, path)
                 self.encoder = BudgetEncoder(ffmpeg, self.on_log, s.get("budget", "balanced"))
                 if self.user_paused or self.auto_paused:
@@ -189,13 +225,17 @@ class ShrinkJob:
                     path, info, vs_settings, None, lambda f, i=i: self.on_progress(i, f),
                     engine="cpu", hwdecode=bool(self.gpu))
                 note = "Saved next to the original"
-                if s.get("replace_original") and self._plays_ok(ffprobe, out, info["duration"]):
-                    try:
-                        if ds.send_to_recycle_bin([path]):
-                            ds.log_removal("recycled-after-shrink", path, before)
-                            note = "Original moved to the Recycle Bin"
-                    except (OSError, PermissionError) as e:
-                        note = f"Kept the original ({e})"
+                if s.get("replace_original"):
+                    if self._plays_ok(ffprobe, out, info["duration"]):
+                        network = ds.is_network_path(path)
+                        try:
+                            out, note = replace_in_place(path, out, permanent=network)
+                            if not os.path.exists(path) and s.get("keep_log", True):
+                                ds.log_removal("replaced-by-shrunk" + ("-network" if network else ""), path, before)
+                        except (OSError, PermissionError) as e:
+                            note = f"Kept the original ({e})"
+                    else:
+                        note = "Kept the original: the shrunk copy didn't pass the check"
                 results.append(dict(path=path, ok=True, before=before, after=after, out=out, note=note))
                 self.on_item(i, "done", note)
             except vs.Cancelled:

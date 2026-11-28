@@ -16,7 +16,7 @@ import threading
 import time
 
 APP_NAME = "DriveSift"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 IS_WIN = os.name == "nt"
 GB = 1024 ** 3
 MIN_TRACKED = 1 * GB  # smallest "large file" the index keeps (the limit can go down to 1 GB)
@@ -53,8 +53,10 @@ def resource_path(*parts):
 
 DEFAULTS = {
     "threshold_gb": 2,
-    "drives": None,            # None = every fixed drive
+    "drives": None,            # None = every local fixed drive (network drives only when ticked)
     "include_usb": False,
+    "shares": [],              # \\\\server\\share addresses added by the person
+    "kept": [],                # paths marked Keep: never suggested again
     "excluded": [],
     "delete_mode": "recycle",  # "recycle" or "ask_permanent"
     "keep_log": True,
@@ -328,8 +330,70 @@ def _media_type(letter):
         k.CloseHandle(wintypes.HANDLE(h))
 
 
-def list_drives(include_usb=False):
-    """[{root, letter, label, media, total, used, free}] for fixed (and optionally USB) drives."""
+def _mapped_unc(letter):
+    """'\\\\NAS\\Media' for a mapped network drive letter, else ''."""
+    if not IS_WIN:
+        return ""
+    buf = ctypes.create_unicode_buffer(1024)
+    size = ctypes.c_ulong(1024)
+    try:
+        if ctypes.windll.mpr.WNetGetConnectionW(f"{letter}:", buf, ctypes.byref(size)) == 0:
+            return buf.value
+    except (OSError, AttributeError):
+        pass
+    return ""
+
+
+def is_unc(path):
+    return path.startswith("\\\\") or path.startswith("//")
+
+
+def share_name(unc):
+    parts = [p for p in unc.replace("/", "\\").split("\\") if p]
+    return "\\\\" + "\\".join(parts[:2]) if len(parts) >= 2 else unc
+
+
+def valid_share(text):
+    """True for \\\\server\\share (optionally with a sub-folder)."""
+    t = text.strip().replace("/", "\\")
+    parts = [p for p in t.split("\\") if p]
+    return t.startswith("\\\\") and len(parts) >= 2 and not any(c in t for c in '<>"|?*')
+
+
+def is_network_path(path, drives=None):
+    """True for files on a network share (UNC path or a mapped network drive letter)."""
+    if is_unc(path):
+        return True
+    if IS_WIN and len(path) >= 2 and path[1] == ":":
+        try:
+            return ctypes.windll.kernel32.GetDriveTypeW(path[:2] + "\\") == 4  # DRIVE_REMOTE
+        except (OSError, AttributeError):
+            return False
+    return any(d.get("network") and path.upper().startswith(d["root"].upper()) for d in (drives or []))
+
+
+def _share_drive(unc):
+    unc = unc.rstrip("\\/") + "\\"
+    d = dict(root=unc, letter="", label=share_name(unc), media="Network share", network=True, unc=share_name(unc),
+             total=0, used=0, free=0, online=False)
+    try:
+        u = shutil.disk_usage(unc)
+        d.update(total=u.total, used=u.used, free=u.free, online=True)
+    except OSError:
+        pass
+    return d
+
+
+def drive_name(d):
+    """'C: Windows', 'Z: Media' or '\\\\NAS\\Media'."""
+    if d.get("letter") and d["letter"] != "/":
+        return f"{d['letter']}: {d['label']}"
+    return d["label"]
+
+
+def list_drives(include_usb=False, shares=(), include_network=True):
+    """[{root, letter, label, media, total, used, free, network, online}] for local fixed drives,
+    optionally USB drives, mapped network drives and saved network shares."""
     drives = []
     if IS_WIN:
         k = ctypes.windll.kernel32
@@ -340,6 +404,12 @@ def list_drives(include_usb=False):
             letter = chr(65 + i)
             root = f"{letter}:\\"
             kind = k.GetDriveTypeW(root)
+            if kind == 4 and include_network:  # a mapped network drive
+                unc = _mapped_unc(letter)
+                d = _share_drive(root)
+                d.update(letter=letter, unc=unc, label=(unc.rstrip("\\").split("\\")[-1] if unc else "Network"))
+                drives.append(d)
+                continue
             if kind != 3 and not (include_usb and kind == 2):  # 3 = fixed, 2 = removable
                 continue
             name = ctypes.create_unicode_buffer(261)
@@ -350,11 +420,16 @@ def list_drives(include_usb=False):
                 continue
             label = name.value or ("Windows" if os.environ.get("SystemDrive", "C:")[0] == letter else "Local Disk")
             drives.append(dict(root=root, letter=letter, label=label, media=_media_type(letter),
-                               total=u.total, used=u.used, free=u.free))
+                               total=u.total, used=u.used, free=u.free, network=False, online=True))
     else:  # used by the tests on Linux
         u = shutil.disk_usage("/")
         drives.append(dict(root="/", letter="/", label="Root", media="Drive",
-                           total=u.total, used=u.used, free=u.free))
+                           total=u.total, used=u.used, free=u.free, network=False, online=True))
+    if include_network:
+        mapped = {os.path.normcase(d.get("unc", "")) for d in drives if d.get("network")}
+        for unc in shares:
+            if os.path.normcase(share_name(unc)) not in mapped:
+                drives.append(_share_drive(unc))
     return drives
 
 
@@ -409,6 +484,79 @@ def check_removable(path):
     return None
 
 
+def check_removable_dir(path):
+    """None if DriveSift may remove this folder, else the reason it won't."""
+    p = _norm(path)
+    drive_root = os.path.splitdrive(os.path.abspath(path))[0]
+    if not os.path.basename(p) or p == _norm(drive_root + os.sep) or (is_unc(path) and len(
+            [x for x in path.replace("/", "\\").split("\\") if x]) <= 2):
+        return "It's a whole drive or share."
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return "The folder is no longer there."
+    if os.path.islink(path) or getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+        return "It's a link to another place, not a real folder."
+    if os.path.basename(p) in SKIP_DIRS:
+        return "Managed by Windows."
+    home = os.path.expanduser("~")
+    users = os.path.dirname(home)
+    for keep in (home, users, os.path.join(home, "AppData")):
+        if p == _norm(keep):
+            return "It's a main Windows user folder."
+    real = os.path.realpath(path)
+    for root in protected_roots():
+        if _within(path, root) or _within(real, root) or _within(root, path):
+            return "It's (or holds) a Windows or program folder."
+    return None
+
+
+def check_removable_any(path):
+    return check_removable_dir(path) if os.path.isdir(path) and not os.path.islink(path) else check_removable(path)
+
+
+def remove_tree(top):
+    """Delete a folder for good without ever following a link or junction out of it.
+    Links inside are removed as links; whatever they point to is left alone. Returns (bytes, skipped)."""
+    reason = check_removable_dir(top)
+    if reason:
+        raise PermissionError(f"{os.path.basename(top)}: {reason}")
+    freed = skipped = 0
+    dirs = [top]
+    stack = [top]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            skipped += 1
+            continue
+        with it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                    link = e.is_symlink() or getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT
+                    if link:  # remove the link/junction itself; what it points to is left alone
+                        try:
+                            os.rmdir(e.path)  # junctions and directory links
+                        except OSError:
+                            os.remove(e.path)  # file links
+                    elif e.is_dir(follow_symlinks=False):
+                        dirs.append(e.path)
+                        stack.append(e.path)
+                    else:
+                        os.remove(e.path)
+                        freed += st.st_size
+                except OSError:
+                    skipped += 1
+    for d in reversed(dirs):
+        try:
+            os.rmdir(d)
+        except OSError:
+            skipped += 1
+    return freed, skipped
+
+
 SYSTEM_HINTS = {
     "hiberfil.sys": "Used for hibernation and Fast Startup. It goes away if hibernation is turned off "
                     "(admin command: powercfg /h off).",
@@ -426,7 +574,7 @@ def send_to_recycle_bin(paths):
     """Move files to the Recycle Bin. Windows asks first if a file is too big for the bin.
     Returns the list of paths that are gone afterwards."""
     for p in paths:
-        reason = check_removable(p)
+        reason = check_removable_any(p)
         if reason:
             raise PermissionError(f"{os.path.basename(p)}: {reason}")
     if not paths:
@@ -451,10 +599,15 @@ def send_to_recycle_bin(paths):
 
 
 def delete_permanently(path):
+    """Delete a file or folder for good (after the window has asked). Returns bytes freed."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        return remove_tree(path)[0]
     reason = check_removable(path)
     if reason:
         raise PermissionError(f"{os.path.basename(path)}: {reason}")
+    size = os.path.getsize(path)
     os.remove(path)
+    return size
 
 
 def show_in_explorer(path):
@@ -492,11 +645,15 @@ def _group(path_lower, kind, win_root, apps, temps):
     return kind if kind in GROUPS else "other"
 
 
+DIR_TRACKED = 32 * 1024 ** 2  # folders this big or bigger keep their total (for Review drive)
+
+
 def scan_drive(root, excluded=(), control=None, progress=None, low_priority=True):
     """Walk one drive without following links or junctions.
 
-    Keeps only files of MIN_TRACKED or more, plus a byte total per file group, so memory stays small
-    however many files the drive has. `progress(dict)` is called about ten times a second.
+    Keeps only files of MIN_TRACKED or more, a byte total per file group, and the total of every
+    folder of DIR_TRACKED or more, so memory stays small however many files the drive has.
+    `progress(dict)` is called about ten times a second.
     """
     control = control or ScanControl()
     excluded = [_norm(e) for e in excluded]
@@ -505,6 +662,7 @@ def scan_drive(root, excluded=(), control=None, progress=None, low_priority=True
     temps = [_norm(p) + os.sep for p in (os.environ.get("TEMP"), os.environ.get("TMP")) if p]
     groups = {}
     large = []
+    own = {}  # folder -> bytes of the files directly in it
     files = bytes_seen = 0
     last = time.monotonic()
     rate_t, rate_n = last, 0
@@ -523,6 +681,7 @@ def scan_drive(root, excluded=(), control=None, progress=None, low_priority=True
                 it = os.scandir(folder)
             except OSError:
                 continue
+            here = 0
             with it:
                 for entry in it:
                     try:
@@ -540,6 +699,7 @@ def scan_drive(root, excluded=(), control=None, progress=None, low_priority=True
                         continue
                     size = st.st_size
                     files += 1
+                    here += size
                     bytes_seen += size
                     pl = entry.path.lower()
                     kind = file_kind(entry.name, pl)
@@ -548,6 +708,7 @@ def scan_drive(root, excluded=(), control=None, progress=None, low_priority=True
                     if size >= MIN_TRACKED:
                         large.append(dict(path=entry.path, name=entry.name, size=size,
                                           mtime=st.st_mtime, kind=kind))
+            own[folder] = here
             now = time.monotonic()
             if progress and now - last >= 0.1:
                 if now - rate_t >= 1.0:
@@ -561,7 +722,24 @@ def scan_drive(root, excluded=(), control=None, progress=None, low_priority=True
             background_mode(False)
     large.sort(key=lambda f: -f["size"])
     return dict(root=root, files=files, bytes=bytes_seen, groups=groups, large=large,
-                stopped=control.stop, when=time.time())
+                dirs=folder_totals(own, root), stopped=control.stop, when=time.time())
+
+
+def folder_totals(own, root):
+    """Add each folder's own bytes into every parent up to root; keep folders of DIR_TRACKED or more.
+    Keys are os.path.normpath() paths, so 'C:\\' and '\\\\NAS\\Media\\' keep their trailing separator."""
+    total = {}
+    for p, v in own.items():
+        k = os.path.normpath(p)
+        total[k] = total.get(k, 0) + v
+    rootk = os.path.normpath(root)
+    for path in sorted(total, key=lambda p: -p.count(os.sep)):  # deepest first
+        if path == rootk:
+            continue
+        parent = os.path.dirname(path)
+        if parent and parent != path:
+            total[parent] = total.get(parent, 0) + total[path]
+    return {p: v for p, v in total.items() if v >= DIR_TRACKED}
 
 
 def save_scan(results, path=None):
