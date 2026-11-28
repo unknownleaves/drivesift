@@ -362,6 +362,10 @@ def valid_share(text):
 
 def is_network_path(path, drives=None):
     """True for files on a network share (UNC path or a mapped network drive letter)."""
+    up = path.upper()
+    for d in sorted(drives or [], key=lambda d: -len(d["root"])):  # DriveSift's own drive list first
+        if up.startswith(d["root"].upper()):
+            return bool(d.get("network"))
     if is_unc(path):
         return True
     if IS_WIN and len(path) >= 2 and path[1] == ":":
@@ -369,7 +373,7 @@ def is_network_path(path, drives=None):
             return ctypes.windll.kernel32.GetDriveTypeW(path[:2] + "\\") == 4  # DRIVE_REMOTE
         except (OSError, AttributeError):
             return False
-    return any(d.get("network") and path.upper().startswith(d["root"].upper()) for d in (drives or []))
+    return False
 
 
 def _share_drive(unc):
