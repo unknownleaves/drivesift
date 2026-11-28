@@ -12,14 +12,14 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import drivesift_core as ds  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sparse  # noqa: E402
+
 OLD = time.time() - 10 * 86400
 
 
 def touch(path, size=10, mtime=OLD):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.truncate(size)
-    os.utime(path, (mtime, mtime))
+    sparse.make(path, size, mtime)
 
 
 class Base(unittest.TestCase):

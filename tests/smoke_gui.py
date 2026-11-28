@@ -22,6 +22,9 @@ os.makedirs(os.environ["LOCALAPPDATA"], exist_ok=True)
 import drivesift as app  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sparse  # noqa: E402
+
 SAMPLE = {
     "C": [("Users/Ana/VMs/Ubuntu/Ubuntu-dev.vhdx", 48.2, 3), ("Users/Ana/Videos/2025/Wedding/RAW/Wedding_ceremony_4K.mov",
           21.7, 240), ("hiberfil.sys", 12.8, 0.1), ("Users/Ana/Downloads/Win11_23H2_x64.iso", 6.2, 700),
@@ -40,12 +43,8 @@ def fail(msg):
     os._exit(1)
 
 
-def sparse(path, gb, age_days):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.truncate(int(gb * GB))
-    t = time.time() - age_days * 86400
-    os.utime(path, (t, t))
+def make_big(path, gb, age_days):
+    sparse.make(path, int(gb * GB), time.time() - age_days * 86400)
 
 
 def build():
@@ -53,7 +52,7 @@ def build():
     for letter, files in SAMPLE.items():
         root = os.path.join(TMP, letter) + os.sep
         for rel, size, age in files:
-            sparse(os.path.join(root, *rel.split("/")), size, age)
+            make_big(os.path.join(root, *rel.split("/")), size, age)
         for i in range(30):  # some ordinary small files
             small = os.path.join(root, "Users", "Ana", "Documents", f"note_{i}.txt")
             os.makedirs(os.path.dirname(small), exist_ok=True)
@@ -73,7 +72,11 @@ def shot(win, name):
 
 
 def main():
+    free_before = shutil.disk_usage(TMP).free
     drives = build()
+    used = free_before - shutil.disk_usage(TMP).free
+    if used > 2 * GB:
+        fail(f"sample files used {used / GB:.1f} GB of real disk space; they should be sparse")
     ds.list_drives = lambda include_usb=False: drives
     q = app.create_app()
     state = app.State(ds.Settings(os.path.join(TMP, "settings.json")))
