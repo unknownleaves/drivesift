@@ -12,10 +12,12 @@ MAX_REAL = 64 * 1024 * 1024  # never really write more than this per file
 def make(path, size, mtime=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
-        if size > MAX_REAL:
-            if os.name == "nt":
-                _set_sparse(f)
-            f.truncate(size)
+        if size > MAX_REAL and os.name == "nt":
+            # Windows' truncate() grows a file by writing zeros, so instead: mark it sparse, then write
+            # one byte at the very end. Everything before that byte is a hole that uses no space.
+            _set_sparse(f)
+            f.seek(size - 1)
+            f.write(b"\0")
         else:
             f.truncate(size)
     if os.name != "nt" and size > MAX_REAL:
