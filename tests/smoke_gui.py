@@ -176,7 +176,8 @@ def main():
             break
     names = sorted(i["name"] for i in rv.items)
     if names != ["Documents", "Downloads", "VMs", "Videos"]:
-        fail(f"Review listed {names} for {rv.folder!r} (loading={rv.loading})")
+        fail(f"Review listed {names} for {rv.folder!r} (loading={rv.loading}, "
+             f"error={getattr(rv, 'list_error', '')!r})")
     for it in rv.items:
         if it["name"] == "VMs":
             rv.set_choice(it, "delete")

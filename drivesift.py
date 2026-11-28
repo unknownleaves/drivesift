@@ -1528,8 +1528,16 @@ class ReviewPage(QWidget):
         self.loading = True
         self.rows.addWidget(self._empty("Reading folder…"))
         folder, dirs = self.folder, res.get("dirs", {})
-        threading.Thread(target=lambda: st.bridge.review_listed.emit(folder, list_folder(folder, dirs)),
-                         daemon=True).start()
+
+        def work():
+            try:
+                items = list_folder(folder, dirs)
+            except Exception as e:  # noqa: BLE001 - shown on screen instead of a stuck "Reading folder…"
+                import traceback
+                traceback.print_exc()
+                items = [dict(error=f"{type(e).__name__}: {e}")]
+            st.bridge.review_listed.emit(folder, items)
+        threading.Thread(target=work, daemon=True).start()
 
     def _empty(self, text):
         lb = w.styled(text, 13, 500, C["muted"], wrap=True)
@@ -1567,6 +1575,14 @@ class ReviewPage(QWidget):
         if folder != self.folder:
             return
         self.loading = False
+        if items and "error" in items[0]:
+            self.items = []
+            clear(self.rows)
+            self.rows.addWidget(self._empty(f"Couldn't read this folder ({items[0]['error']})."))
+            self.rows.addStretch(1)
+            self.list_error = items[0]["error"]
+            return
+        self.list_error = ""
         self.items = items
         kept = self.state.kept()
         for it in items:  # show existing Keep marks
