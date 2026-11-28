@@ -20,7 +20,19 @@ os.environ["LOCALAPPDATA"] = os.path.join(TMP, "appdata")  # settings, logs: kee
 os.makedirs(os.environ["LOCALAPPDATA"], exist_ok=True)
 
 import drivesift as app  # noqa: E402
-from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+
+class QTest:
+    """Waits while letting background threads run (time.sleep releases Python's lock; on Windows
+    QTest.qWait may not, which starves the threads that read folders)."""
+
+    @staticmethod
+    def qWait(ms):
+        end = time.monotonic() + ms / 1000
+        while time.monotonic() < end:
+            QApplication.processEvents()
+            time.sleep(0.01)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sparse  # noqa: E402

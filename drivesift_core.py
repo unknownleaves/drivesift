@@ -445,8 +445,21 @@ def _norm(p):
     return os.path.normcase(os.path.abspath(p)).rstrip("\\/")
 
 
+_PROTECTED = {}
+
+
 def protected_roots():
+    """Windows, Program Files and ProgramData (as written and fully resolved). Worked out once."""
     env = os.environ
+    key = tuple(env.get(k, "") for k in ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)",
+                                          "ProgramW6432", "ProgramData", "SystemDrive"))
+    if key not in _PROTECTED:
+        _PROTECTED.clear()
+        _PROTECTED[key] = _protected_roots(env)
+    return _PROTECTED[key]
+
+
+def _protected_roots(env):
     roots = [env.get("SystemRoot") or env.get("windir"), env.get("ProgramFiles"),
              env.get("ProgramFiles(x86)"), env.get("ProgramW6432"), env.get("ProgramData")]
     if IS_WIN:
