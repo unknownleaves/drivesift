@@ -259,8 +259,10 @@ class ProcessMeter:
         if not IS_WIN:
             return 0.0, 0
         try:
+            from ctypes import wintypes
             k = ctypes.windll.kernel32
-            h = k.GetCurrentProcess()
+            k.GetCurrentProcess.restype = wintypes.HANDLE  # a pseudo-handle (-1): keep all 64 bits
+            h = wintypes.HANDLE(k.GetCurrentProcess())
             c, e, kt, ut = (ctypes.c_ulonglong() for _ in range(4))
             k.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(kt), ctypes.byref(ut))
             busy = (kt.value + ut.value) / 1e7

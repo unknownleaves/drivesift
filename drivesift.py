@@ -117,7 +117,10 @@ def process_io_read():
         _fields_ = [(n, ctypes.c_ulonglong) for n in ("ReadOp", "WriteOp", "OtherOp", "Read", "Write", "Other")]
     io = IO()
     try:
-        ctypes.windll.kernel32.GetProcessIoCounters(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(io))
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.GetProcessIoCounters(wintypes.HANDLE(k.GetCurrentProcess()), ctypes.byref(io))
         return io.Read + io.Other
     except (OSError, AttributeError):
         return 0
@@ -2113,8 +2116,26 @@ def create_app(argv=None):
     return app
 
 
+def crash_log():
+    """If DriveSift ever crashes, the reason is written to %LOCALAPPDATA%\\DriveSift\\crash.log (on this PC only)."""
+    import faulthandler
+    import traceback
+    try:
+        f = open(os.path.join(ds.data_dir(), "crash.log"), "w", encoding="utf-8")  # noqa: SIM115 - open for the app's life
+    except OSError:
+        return
+    faulthandler.enable(f)
+
+    def hook(kind, value, tb):
+        f.write("".join(traceback.format_exception(kind, value, tb)))
+        f.flush()
+        sys.__excepthook__(kind, value, tb)
+    sys.excepthook = hook
+
+
 def main():
     selftest = "--selftest" in sys.argv
+    crash_log()
     app = create_app()
     state = State()
     state.load()
@@ -2122,8 +2143,11 @@ def main():
     win.show()
     dark_title_bar(win)
     win.go("overview")
-    if selftest:
-        QTimer.singleShot(2500, lambda: app.exit(0 if win.isVisible() else 3))
+    if selftest:  # used by the build check: open every screen, then quit
+        keys = list(win.pages)
+        for i, key in enumerate(keys):
+            QTimer.singleShot(300 * (i + 1), lambda k=key: win.go(k) if k != "scan" else None)
+        QTimer.singleShot(300 * len(keys) + 1500, lambda: app.exit(0 if win.isVisible() else 3))
     sys.exit(app.exec())
 
 

@@ -46,6 +46,9 @@ jobs:
           path: screenshots
           if-no-files-found: ignore
 
+      - name: Self-test (real drives, no changes)
+        run: python drivesift.py --selftest
+
       - name: Build DriveSift.exe
         run: pyinstaller --noconfirm --onefile --windowed --name DriveSift --icon assets/drivesift.ico --add-data "assets;assets" drivesift.py
 
@@ -54,7 +57,11 @@ jobs:
         run: |
           $p = Start-Process dist/DriveSift.exe -ArgumentList '--selftest' -PassThru
           if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "DriveSift.exe did not exit (hung?)" }
-          if ($p.ExitCode -ne 0) { throw "DriveSift.exe self-test failed with exit code $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) {
+            $log = Join-Path $env:LOCALAPPDATA 'DriveSift\crash.log'
+            if (Test-Path $log) { Get-Content $log }
+            throw "DriveSift.exe self-test failed with exit code $($p.ExitCode)"
+          }
           $mb = [math]::Round((Get-Item dist/DriveSift.exe).Length / 1MB, 1)
           Write-Host "::notice::DriveSift.exe starts fine ($mb MB)"
 
