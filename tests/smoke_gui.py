@@ -176,6 +176,12 @@ def main():
             break
     names = sorted(i["name"] for i in rv.items)
     if names != ["Documents", "Downloads", "VMs", "Videos"]:
+        import faulthandler
+        faulthandler.dump_traceback(sys.stdout, all_threads=True)
+        t0 = time.monotonic()
+        direct = app.list_folder(ana, state.scan[drives[0]["root"]].get("dirs", {}))
+        print("direct list_folder:", sorted(i["name"] for i in direct), f"{time.monotonic() - t0:.2f}s")
+        sys.stdout.flush()
         fail(f"Review listed {names} for {rv.folder!r} (loading={rv.loading}, "
              f"error={getattr(rv, 'list_error', '')!r})")
     for it in rv.items:
