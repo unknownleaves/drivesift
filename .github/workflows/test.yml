@@ -65,6 +65,16 @@ jobs:
           $mb = [math]::Round((Get-Item dist/DriveSift.exe).Length / 1MB, 1)
           Write-Host "::notice::DriveSift.exe starts fine ($mb MB)"
 
+      - name: If the .exe failed, build a console copy and show its error
+        if: failure()
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --onefile --console --name DriveSiftDebug --add-data "assets;assets" drivesift.py *> build-debug.txt
+          $env:QT_DEBUG_PLUGINS = "1"
+          & dist/DriveSiftDebug.exe --selftest 2>&1 | Select-Object -Last 60
+          Write-Host "exit code: $LASTEXITCODE"
+          Select-String -Path build-debug.txt -Pattern "WARNING|ERROR" | Select-Object -First 40
+
       - name: Upload DriveSift.exe
         uses: actions/upload-artifact@v4
         with:
