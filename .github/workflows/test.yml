@@ -3,7 +3,10 @@
 #   2. opens every screen with sample data and saves screenshots,
 #   3. builds DriveSift.exe and checks that it starts.
 # Screenshots and the .exe are attached to the run (Actions tab -> the run -> Artifacts).
-# Read-only: this workflow can't change the repository and uses no secrets.
+#
+# On a push to main, if VERSION in drivesift_core.py is new, the "release" job then publishes
+# GitHub Release vX.Y.Z with DriveSift.exe + SHA256SUMS.txt (what install.ps1 downloads), and
+# tests install.ps1 for real. Only that job may write to the repository; it uses no other secrets.
 name: Test & build
 
 on:
@@ -29,6 +32,13 @@ jobs:
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt pyinstaller==6.22.3
+
+      - name: Check install.ps1 parses
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { Write-Host $_ }; throw "install.ps1 has syntax errors" }
 
       - name: Safety tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
@@ -80,3 +90,84 @@ jobs:
         with:
           name: DriveSift-exe
           path: dist/DriveSift.exe
+
+  release:
+    needs: windows
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read VERSION and check whether it's already released
+        id: ver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = (Select-String -Path drivesift_core.py -Pattern '^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"').Matches[0].Groups[1].Value
+          if (-not $v) { throw 'Could not find VERSION = "X.Y.Z" in drivesift_core.py' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          gh release view "v$v" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "v$v is already released. Bump VERSION in drivesift_core.py to publish a new one."
+            "skip=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+
+      - uses: actions/download-artifact@v4
+        if: steps.ver.outputs.skip != 'true'
+        with:
+          name: DriveSift-exe
+          path: release
+
+      - name: Add checksums and source
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          git archive --format=zip --prefix=DriveSift/ -o release/DriveSift-source.zip HEAD
+          Get-ChildItem release -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content release/SHA256SUMS.txt
+          Get-Content release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release create "v$v" release/DriveSift.exe release/SHA256SUMS.txt release/DriveSift-source.zip `
+            --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "DriveSift $v" --generate-notes
+
+      - name: Test install.ps1 (install, check, uninstall)
+        shell: powershell   # Windows PowerShell 5.1, what most PCs run it with
+        env:
+          DRIVESIFT_NO_LAUNCH: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./install.ps1
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\DriveSift'
+          $exe = Join-Path $dir 'DriveSift.exe'
+          if (-not (Test-Path $exe)) { throw 'install.ps1 did not install DriveSift.exe' }
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'DriveSift.lnk'))) { throw 'no Start menu shortcut' }
+          $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DriveSift'
+          Write-Host "Installed version $($reg.DisplayVersion)"
+          $p = Start-Process $exe -ArgumentList '--selftest' -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw 'installed DriveSift.exe hung' }
+          if ($p.ExitCode -ne 0) { throw "installed DriveSift.exe failed with exit code $($p.ExitCode)" }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dir 'uninstall.ps1')
+          Start-Sleep -Seconds 2
+          if (Test-Path $dir) { throw 'uninstall left the program folder behind' }
+          if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DriveSift') { throw 'uninstall left the Apps entry' }
+          Write-Host '::notice::install.ps1 installs, runs and uninstalls DriveSift cleanly'

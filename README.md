@@ -29,7 +29,21 @@ DriveSift is careful by design:
 - Shrinking runs FFmpeg at a lower Windows priority and limits it to a set number of CPU cores. You can change this mid-encode. It pauses during games, full-screen apps and on battery.
 - If Windows' *Animation effects* is off, DriveSift doesn't animate either.
 
-## Run it
+## Install
+
+Open **PowerShell** (press Start, type `powershell`, press Enter), paste this and press Enter:
+
+```powershell
+irm https://raw.githubusercontent.com/unknownleaves/drivesift/main/install.ps1 | iex
+```
+
+This downloads the latest `DriveSift.exe` from [Releases](https://github.com/unknownleaves/drivesift/releases/latest) and installs it to `%LOCALAPPDATA%\Programs\DriveSift` (no admin needed). It **only installs the file if its SHA-256 checksum matches** the one published with the release. It also adds Start menu and Desktop shortcuts, then opens the app. Running the same command again updates or repairs it.
+
+To uninstall, go to **Settings → Apps → Installed apps → DriveSift → Uninstall**. This removes the app, its shortcuts, settings and logs. FFmpeg is kept, because VidShrink shares it.
+
+Windows SmartScreen may warn about an unrecognised app the first time it starts. Click **More info → Run anyway**.
+
+## Run from source
 
 1. Install **Python 3.10 or newer** from https://www.python.org/downloads/ (tick **"Add python.exe to PATH"**).
 2. Download this repository (**Code → Download ZIP**) and unzip it.
@@ -38,6 +52,10 @@ DriveSift is careful by design:
 **Make a standalone .exe:** double-click **`Build EXE.bat`**. You'll get `dist\DriveSift.exe`, which runs without Python.
 
 Every push is also tested and built on a Windows machine by GitHub Actions. Open the **Actions** tab, pick a run, and download **DriveSift-exe** or **screenshots** under *Artifacts*.
+
+## Publishing a new version (for the maintainer)
+
+Raise `VERSION` at the top of `drivesift_core.py` (e.g. `0.1.1`) and push to `main`. GitHub Actions tests everything on Windows first. Only if every test passes does it publish release **v0.1.1** with `DriveSift.exe`, `SHA256SUMS.txt` and the source, then try `install.ps1` against it: install, run, uninstall. Pushes that don't change `VERSION` publish nothing.
 
 ## Project layout
 
@@ -49,6 +67,7 @@ Every push is also tested and built on a Windows machine by GitHub Actions. Open
 | `shrink_engine.py` | Runs VidShrink's encoder with a CPU budget, pause-on-game and check-then-replace |
 | `vidshrink_core.py` | The VidShrink engine, copied unchanged from [unknownleaves/vidshrink](https://github.com/unknownleaves/vidshrink) (v1.2.0, commit `256cfc9`). To update it, copy the new file over this one. |
 | `assets/` | App icon (`drivesift.svg` → `drivesift.ico` via `tools/make_icon.py`) and fonts |
+| `install.ps1` | The one-line installer (downloads the latest release and checks its checksum) |
 | `tests/` | `test_core.py` covers the safety rules; `smoke_gui.py` opens every screen with sample data and takes screenshots |
 
 **Fonts:** [Manrope](https://github.com/sharanda/manrope) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the SIL Open Font License (see `assets/fonts/OFL-*.txt`), from the Google Fonts repository.
