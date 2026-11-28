@@ -167,8 +167,16 @@ def main():
     win.go("review")
     rv.pick_drive(drives[0]["root"])
     QTest.qWait(600)
-    rv.open_folder(os.path.join(drives[0]["root"], "Users", "Ana"))
-    QTest.qWait(800)
+    ana = os.path.join(drives[0]["root"], "Users", "Ana")
+    rv.items = []
+    rv.open_folder(ana)
+    for _ in range(100):  # the folder is read on a background thread
+        QTest.qWait(100)
+        if rv.items and not rv.loading:
+            break
+    names = sorted(i["name"] for i in rv.items)
+    if names != ["Documents", "Downloads", "VMs", "Videos"]:
+        fail(f"Review listed {names} for {rv.folder!r} (loading={rv.loading})")
     for it in rv.items:
         if it["name"] == "VMs":
             rv.set_choice(it, "delete")
